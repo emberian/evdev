@@ -32,6 +32,8 @@ pub struct Device {
     raw: RawDevice,
     prev_state: DeviceState,
     state: DeviceState,
+    /// Where a resync fetches the state, before it is known to be complete.
+    fetched: DeviceState,
     block_dropped: bool,
 }
 
@@ -59,11 +61,13 @@ impl Device {
     pub(crate) fn from_raw_device(raw: RawDevice) -> Device {
         let state = DeviceState::new(&raw);
         let prev_state = state.clone();
+        let fetched = state.clone();
 
         Device {
             raw,
             prev_state,
             state,
+            fetched,
             block_dropped: false,
         }
     }
@@ -305,40 +309,45 @@ impl Device {
         self.raw.get_led_state()
     }
 
-    fn sync_state(&mut self, now: SystemTime) -> io::Result<()> {
-        if let Some(ref mut key_vals) = self.state.key_vals {
-            self.raw.update_key_state(key_vals)?;
-        }
-        if let Some(ref mut abs_vals) = self.state.abs_vals {
-            self.raw.update_abs_state(abs_vals)?;
-        }
-        if let Some(ref mut switch_vals) = self.state.switch_vals {
-            self.raw.update_switch_state(switch_vals)?;
-        }
-        if let Some(ref mut led_vals) = self.state.led_vals {
-            self.raw.update_led_state(led_vals)?;
-        }
-        self.state.timestamp = now;
-        Ok(())
-    }
-
     fn fetch_events_inner(&mut self) -> io::Result<Option<SyncState>> {
         let block_dropped = std::mem::take(&mut self.block_dropped);
-        let sync = if block_dropped {
-            self.prev_state.clone_from(&self.state);
+        if block_dropped {
+            // Events read after the dropped frame are older than the state
+            // about to be fetched. The kernel also removes queued key,
+            // switch and LED events from its buffer as it hands their state
+            // over (`evdev_handle_get_val`), so replaying these after the
+            // fetch could undo it with nothing later to correct it: a press
+            // whose release was removed would stay pressed. Discard them
+            // first, as libevdev does. Relative motion and other events
+            // with no state to fetch are lost with them.
+            self.raw.event_buf.clear();
             let now = SystemTime::now();
-            self.sync_state(now)?;
-            Some(SyncState::KeyTypes {
+            let raw = &self.raw;
+            let fetched = resync(
+                &mut self.state,
+                &mut self.prev_state,
+                &mut self.fetched,
+                |into| fetch_state(raw, into, now),
+            );
+            if let Err(error) = fetched {
+                // The resync is still owed: the next fetch tries again.
+                self.block_dropped = true;
+                return Err(error);
+            }
+            // Hand the resync over without reading first. On a blocking
+            // device the read would wait for the device's next report with
+            // the resync in hand, and on a non-blocking one it fails with
+            // EAGAIN when there is nothing to read, which would lose the
+            // resync. The next fetch does the reading.
+            return Ok(Some(SyncState::KeyTypes {
                 time: crate::systime_to_timeval(&now),
                 start: KeyCode::new(0),
-            })
-        } else {
-            None
-        };
+            }));
+        }
 
         self.raw.fill_events()?;
 
-        Ok(sync)
+        Ok(None)
     }
 
     /// Fetches and returns events from the kernel ring buffer, doing synchronization on SYN_DROPPED.
@@ -346,6 +355,12 @@ impl Device {
     /// By default this will block until events are available. Typically, users will want to call
     /// this in a tight loop within a thread.
     /// Will insert "fake" events.
+    ///
+    /// When a fetch finds that the kernel dropped events, the next fetch returns only the "fake"
+    /// events that bring the caller up to date, without reading from the device and so without
+    /// blocking. A caller of a non-blocking device should therefore fetch until it gets
+    /// [`io::ErrorKind::WouldBlock`], not once per readiness notification, or the resync waits
+    /// for the device's next report.
     pub fn fetch_events(&mut self) -> io::Result<FetchEventsSynced<'_>> {
         let sync = self.fetch_events_inner()?;
 
@@ -413,6 +428,47 @@ impl Device {
     pub fn set_ff_autocenter(&mut self, value: u16) -> io::Result<()> {
         self.raw.set_ff_autocenter(value)
     }
+}
+
+/// Fetches the device's whole state into `into`, as of `now`.
+fn fetch_state(raw: &RawDevice, into: &mut DeviceState, now: SystemTime) -> io::Result<()> {
+    if let Some(ref mut key_vals) = into.key_vals {
+        raw.update_key_state(key_vals)?;
+    }
+    if let Some(ref mut abs_vals) = into.abs_vals {
+        raw.update_abs_state(abs_vals)?;
+    }
+    if let Some(ref mut switch_vals) = into.switch_vals {
+        raw.update_switch_state(switch_vals)?;
+    }
+    if let Some(ref mut led_vals) = into.led_vals {
+        raw.update_led_state(led_vals)?;
+    }
+    into.timestamp = now;
+    Ok(())
+}
+
+/// Runs `fetch` into `scratch` and, only if it succeeds, makes the result the
+/// new `state`, leaving the state the caller was last handed in `prev` for
+/// the resync to be computed against.
+///
+/// `fetch` is several ioctls and can fail part way, for example when a signal
+/// interrupts one. Fetching straight into `state` would then leave it half
+/// updated, and the retry would treat the keys that were already written as
+/// handed over, so their change would never be reported. A failed fetch
+/// changes neither `state` nor `prev`. Nothing is allocated: the three states
+/// have the same shape.
+fn resync(
+    state: &mut DeviceState,
+    prev: &mut DeviceState,
+    scratch: &mut DeviceState,
+    fetch: impl FnOnce(&mut DeviceState) -> io::Result<()>,
+) -> io::Result<()> {
+    scratch.clone_from(state);
+    fetch(scratch)?;
+    prev.clone_from(state);
+    std::mem::swap(state, scratch);
+    Ok(())
 }
 
 impl Drop for Device {
@@ -646,11 +702,19 @@ fn sync_events(
                         *range = event_buf.len()..event_buf.len();
                         break 'outer Err(true);
                     } else {
+                        // Apply the frame to the state only now that it is
+                        // known to be whole. The resync after a drop is
+                        // computed against the cached state, so a change
+                        // from a frame that is then dropped must not be in
+                        // it, or it is never reported.
+                        for ev in &event_buf[block_start..i] {
+                            handle_event(InputEvent::from(*ev));
+                        }
                         *range = block_start..i + 1;
                         continue 'outer;
                     }
                 }
-                _ => handle_event(ev),
+                _ => {}
             }
         }
         break Err(false);
@@ -857,6 +921,10 @@ mod tokio_stream {
                 loop {
                     let mut guard = ready!(self.device.poll_read_ready_mut(cx))?;
 
+                    // A fetch that owes a resync returns it without reading, so
+                    // it cannot report would-block here. `block_dropped` is only
+                    // set after a read that succeeded, when the readiness seen
+                    // above still holds.
                     let res = guard.try_io(|device| device.get_mut().fetch_events_inner());
                     match res {
                         Ok(res) => {
@@ -939,6 +1007,71 @@ mod tests {
             result_events_iter(&[KEY4, REPORT, KEY4, DROPPED, REPORT]),
             vec![Ok(KEY4), Ok(REPORT), Err(())],
         );
+    }
+
+    /// The events handed to the state while iterating over `events`.
+    fn handled(events: &[input_event]) -> Vec<input_event> {
+        let mut handled = Vec::new();
+        let mut range = 0..0;
+        while sync_events(&mut range, events, |ev| handled.push(*ev.as_ref()))
+            .0
+            .is_ok()
+        {}
+        handled
+    }
+
+    #[test]
+    fn test_state_takes_whole_frames_only() {
+        // a frame is applied when its SYN_REPORT is seen
+        assert_eq!(handled(&[KEY4, REPORT]), vec![KEY4]);
+        // a frame cut off at the end of the buffer is not applied yet
+        assert_eq!(handled(&[KEY4]), vec![]);
+        assert_eq!(handled(&[KEY4, REPORT, KEY4]), vec![KEY4]);
+        // nor is a frame that the kernel dropped part of, which it leaves
+        // as the SYN_DROPPED and the newest event
+        assert_eq!(handled(&[DROPPED, KEY4, REPORT]), vec![]);
+        assert_eq!(handled(&[KEY4, DROPPED, REPORT]), vec![]);
+        assert_eq!(handled(&[KEY4, REPORT, DROPPED, KEY4, REPORT]), vec![KEY4]);
+    }
+
+    fn key_and_abs_state() -> DeviceState {
+        DeviceState {
+            timestamp: std::time::UNIX_EPOCH,
+            key_vals: Some(AttributeSet::new()),
+            abs_vals: Some(Box::new(crate::raw_stream::ABS_VALS_INIT)),
+            switch_vals: None,
+            led_vals: None,
+        }
+    }
+
+    #[test]
+    fn test_resync_takes_nothing_from_a_failed_fetch() {
+        let (mut state, mut prev, mut scratch) = (
+            key_and_abs_state(),
+            key_and_abs_state(),
+            key_and_abs_state(),
+        );
+
+        // the fetch fails after the keys were read, as when a signal
+        // interrupts the second ioctl
+        let failed = resync(&mut state, &mut prev, &mut scratch, |into| {
+            into.key_vals.as_mut().unwrap().insert(KeyCode::KEY_4);
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        });
+        assert!(failed.is_err());
+        assert!(!state.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert!(!prev.key_vals().unwrap().contains(KeyCode::KEY_4));
+
+        // the retry still has the press to hand over
+        resync(&mut state, &mut prev, &mut scratch, |into| {
+            into.key_vals.as_mut().unwrap().insert(KeyCode::KEY_4);
+            into.abs_vals.as_mut().unwrap()[0].value = 7;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!prev.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert!(state.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert_eq!(state.abs_vals().unwrap()[0].value, 7);
     }
 
     #[test]
