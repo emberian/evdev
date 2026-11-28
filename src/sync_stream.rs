@@ -32,6 +32,8 @@ pub struct Device {
     raw: RawDevice,
     prev_state: DeviceState,
     state: DeviceState,
+    /// Where a resync fetches the state, before it is known to be complete.
+    fetched: DeviceState,
     block_dropped: bool,
 }
 
@@ -59,11 +61,13 @@ impl Device {
     pub(crate) fn from_raw_device(raw: RawDevice) -> Device {
         let state = DeviceState::new(&raw);
         let prev_state = state.clone();
+        let fetched = state.clone();
 
         Device {
             raw,
             prev_state,
             state,
+            fetched,
             block_dropped: false,
         }
     }
@@ -305,23 +309,6 @@ impl Device {
         self.raw.get_led_state()
     }
 
-    fn sync_state(&mut self, now: SystemTime) -> io::Result<()> {
-        if let Some(ref mut key_vals) = self.state.key_vals {
-            self.raw.update_key_state(key_vals)?;
-        }
-        if let Some(ref mut abs_vals) = self.state.abs_vals {
-            self.raw.update_abs_state(abs_vals)?;
-        }
-        if let Some(ref mut switch_vals) = self.state.switch_vals {
-            self.raw.update_switch_state(switch_vals)?;
-        }
-        if let Some(ref mut led_vals) = self.state.led_vals {
-            self.raw.update_led_state(led_vals)?;
-        }
-        self.state.timestamp = now;
-        Ok(())
-    }
-
     fn fetch_events_inner(&mut self) -> io::Result<Option<SyncState>> {
         let block_dropped = std::mem::take(&mut self.block_dropped);
         if block_dropped {
@@ -334,9 +321,15 @@ impl Device {
             // first, as libevdev does. Relative motion and other events
             // with no state to fetch are lost with them.
             self.raw.event_buf.clear();
-            self.prev_state.clone_from(&self.state);
             let now = SystemTime::now();
-            if let Err(error) = self.sync_state(now) {
+            let raw = &self.raw;
+            let fetched = resync(
+                &mut self.state,
+                &mut self.prev_state,
+                &mut self.fetched,
+                |into| fetch_state(raw, into, now),
+            );
+            if let Err(error) = fetched {
                 // The resync is still owed: the next fetch tries again.
                 self.block_dropped = true;
                 return Err(error);
@@ -435,6 +428,47 @@ impl Device {
     pub fn set_ff_autocenter(&mut self, value: u16) -> io::Result<()> {
         self.raw.set_ff_autocenter(value)
     }
+}
+
+/// Fetches the device's whole state into `into`, as of `now`.
+fn fetch_state(raw: &RawDevice, into: &mut DeviceState, now: SystemTime) -> io::Result<()> {
+    if let Some(ref mut key_vals) = into.key_vals {
+        raw.update_key_state(key_vals)?;
+    }
+    if let Some(ref mut abs_vals) = into.abs_vals {
+        raw.update_abs_state(abs_vals)?;
+    }
+    if let Some(ref mut switch_vals) = into.switch_vals {
+        raw.update_switch_state(switch_vals)?;
+    }
+    if let Some(ref mut led_vals) = into.led_vals {
+        raw.update_led_state(led_vals)?;
+    }
+    into.timestamp = now;
+    Ok(())
+}
+
+/// Runs `fetch` into `scratch` and, only if it succeeds, makes the result the
+/// new `state`, leaving the state the caller was last handed in `prev` for
+/// the resync to be computed against.
+///
+/// `fetch` is several ioctls and can fail part way, for example when a signal
+/// interrupts one. Fetching straight into `state` would then leave it half
+/// updated, and the retry would treat the keys that were already written as
+/// handed over, so their change would never be reported. A failed fetch
+/// changes neither `state` nor `prev`. Nothing is allocated: the three states
+/// have the same shape.
+fn resync(
+    state: &mut DeviceState,
+    prev: &mut DeviceState,
+    scratch: &mut DeviceState,
+    fetch: impl FnOnce(&mut DeviceState) -> io::Result<()>,
+) -> io::Result<()> {
+    scratch.clone_from(state);
+    fetch(scratch)?;
+    prev.clone_from(state);
+    std::mem::swap(state, scratch);
+    Ok(())
 }
 
 impl Drop for Device {
@@ -998,6 +1032,46 @@ mod tests {
         assert_eq!(handled(&[DROPPED, KEY4, REPORT]), vec![]);
         assert_eq!(handled(&[KEY4, DROPPED, REPORT]), vec![]);
         assert_eq!(handled(&[KEY4, REPORT, DROPPED, KEY4, REPORT]), vec![KEY4]);
+    }
+
+    fn key_and_abs_state() -> DeviceState {
+        DeviceState {
+            timestamp: std::time::UNIX_EPOCH,
+            key_vals: Some(AttributeSet::new()),
+            abs_vals: Some(Box::new(crate::raw_stream::ABS_VALS_INIT)),
+            switch_vals: None,
+            led_vals: None,
+        }
+    }
+
+    #[test]
+    fn test_resync_takes_nothing_from_a_failed_fetch() {
+        let (mut state, mut prev, mut scratch) = (
+            key_and_abs_state(),
+            key_and_abs_state(),
+            key_and_abs_state(),
+        );
+
+        // the fetch fails after the keys were read, as when a signal
+        // interrupts the second ioctl
+        let failed = resync(&mut state, &mut prev, &mut scratch, |into| {
+            into.key_vals.as_mut().unwrap().insert(KeyCode::KEY_4);
+            Err(io::Error::from_raw_os_error(libc::EINTR))
+        });
+        assert!(failed.is_err());
+        assert!(!state.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert!(!prev.key_vals().unwrap().contains(KeyCode::KEY_4));
+
+        // the retry still has the press to hand over
+        resync(&mut state, &mut prev, &mut scratch, |into| {
+            into.key_vals.as_mut().unwrap().insert(KeyCode::KEY_4);
+            into.abs_vals.as_mut().unwrap()[0].value = 7;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!prev.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert!(state.key_vals().unwrap().contains(KeyCode::KEY_4));
+        assert_eq!(state.abs_vals().unwrap()[0].value, 7);
     }
 
     #[test]
