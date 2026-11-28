@@ -267,7 +267,9 @@ impl VirtualDevice {
 
         Ok(VirtualDevice {
             fd,
-            event_buf: vec![],
+            // Room for one batch: every fetch drains the buffer, so reading
+            // does not allocate.
+            event_buf: Vec::with_capacity(crate::EVENT_BATCH_SIZE),
         })
     }
 
