@@ -793,6 +793,13 @@ mod tokio_stream {
         pub(crate) fn new(device: RawDevice) -> io::Result<Self> {
             use nix::fcntl;
             fcntl::fcntl(&device, fcntl::F_SETFL(fcntl::OFlag::O_NONBLOCK))?;
+            // `AsyncFd::new` is deprecated since tokio 1.53.3 in favor of the
+            // unsafe `AsyncFd::register`, which older tokio releases lack.
+            // This crate never closes or replaces the descriptor while the
+            // `AsyncFd` holds it. `device_mut()` hands out `&mut`, so that
+            // still relies on callers not swapping the device, as it
+            // always has.
+            #[allow(deprecated)]
             let device = AsyncFd::new(device)?;
             Ok(Self { device, index: 0 })
         }
