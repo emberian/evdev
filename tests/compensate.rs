@@ -175,6 +175,40 @@ pub fn test_compensate_does_not_wait_for_the_device() -> std::io::Result<()> {
     Ok(())
 }
 
+#[test]
+pub fn test_compensate_discards_stale_events() -> std::io::Result<()> {
+    let (mut input, mut output) = get_test_device()?;
+    input.set_nonblocking(true)?;
+
+    // Make overflow, then press: the press is read in the same batch as the
+    // SYN_DROPPED, after the dropped frame. This counts on the kernel's
+    // buffer for this device being 64 events and on what is left after the
+    // overflow fitting one read, as the tests above count on 30 clicks
+    // overflowing it.
+    for _ in 0..30 {
+        output.emit(&key_click(KeyCode::KEY_DOT))?;
+    }
+    output.emit(&[key_event(KeyCode::KEY_A, 1)])?;
+
+    // This reads the batch and finds the SYN_DROPPED; the resync is due on
+    // the next fetch.
+    assert_eq!(0, input.fetch_events()?.into_iter().count());
+
+    // Released before the resync fetches the state. The kernel drops this
+    // event from its queue when the key state is read.
+    output.emit(&[key_event(KeyCode::KEY_A, 0)])?;
+
+    let events = fetch_until_would_block(&mut input)?;
+    assert_ne!(Some(1), final_event_state(KeyCode::KEY_A, &events));
+    assert!(!input
+        .cached_state()
+        .key_vals()
+        .unwrap()
+        .contains(KeyCode::KEY_A));
+
+    Ok(())
+}
+
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn test_compensate_event_stream() -> std::io::Result<()> {
