@@ -324,21 +324,24 @@ impl Device {
 
     fn fetch_events_inner(&mut self) -> io::Result<Option<SyncState>> {
         let block_dropped = std::mem::take(&mut self.block_dropped);
-        let sync = if block_dropped {
+        if block_dropped {
             self.prev_state.clone_from(&self.state);
             let now = SystemTime::now();
             self.sync_state(now)?;
-            Some(SyncState::KeyTypes {
+            // Hand the resync over without reading first. On a blocking
+            // device the read would wait for the device's next report with
+            // the resync in hand, and on a non-blocking one it fails with
+            // EAGAIN when there is nothing to read, which would lose the
+            // resync. The next fetch does the reading.
+            return Ok(Some(SyncState::KeyTypes {
                 time: crate::systime_to_timeval(&now),
                 start: KeyCode::new(0),
-            })
-        } else {
-            None
-        };
+            }));
+        }
 
         self.raw.fill_events()?;
 
-        Ok(sync)
+        Ok(None)
     }
 
     /// Fetches and returns events from the kernel ring buffer, doing synchronization on SYN_DROPPED.
@@ -346,6 +349,12 @@ impl Device {
     /// By default this will block until events are available. Typically, users will want to call
     /// this in a tight loop within a thread.
     /// Will insert "fake" events.
+    ///
+    /// When a fetch finds that the kernel dropped events, the next fetch returns only the "fake"
+    /// events that bring the caller up to date, without reading from the device and so without
+    /// blocking. A caller of a non-blocking device should therefore fetch until it gets
+    /// [`io::ErrorKind::WouldBlock`], not once per readiness notification, or the resync waits
+    /// for the device's next report.
     pub fn fetch_events(&mut self) -> io::Result<FetchEventsSynced<'_>> {
         let sync = self.fetch_events_inner()?;
 
@@ -857,6 +866,10 @@ mod tokio_stream {
                 loop {
                     let mut guard = ready!(self.device.poll_read_ready_mut(cx))?;
 
+                    // A fetch that owes a resync returns it without reading, so
+                    // it cannot report would-block here. `block_dropped` is only
+                    // set after a read that succeeded, when the readiness seen
+                    // above still holds.
                     let res = guard.try_io(|device| device.get_mut().fetch_events_inner());
                     match res {
                         Ok(res) => {
