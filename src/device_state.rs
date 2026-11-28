@@ -122,7 +122,56 @@ impl DeviceState {
                     .expect("got an abs event despite not supporting absolute axes");
                 axes[axis.0 as usize].value = ev.value();
             }
+            EventSummary::Switch(_, code, _) => {
+                let switches = self
+                    .switch_vals
+                    .as_deref_mut()
+                    .expect("got a switch event despite not supporting switches");
+                switches.set(code, ev.value() != 0);
+            }
+            EventSummary::Led(_, code, _) => {
+                let leds = self
+                    .led_vals
+                    .as_deref_mut()
+                    .expect("got an LED event despite not supporting LEDs");
+                leds.set(code, ev.value() != 0);
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EventType;
+
+    #[test]
+    fn test_switch_and_led_events_update_the_state() {
+        let mut state = DeviceState {
+            timestamp: std::time::UNIX_EPOCH,
+            key_vals: None,
+            abs_vals: None,
+            switch_vals: Some(AttributeSet::new()),
+            led_vals: Some(AttributeSet::new()),
+        };
+
+        state.process_event(InputEvent::new(
+            EventType::SWITCH.0,
+            SwitchCode::SW_LID.0,
+            1,
+        ));
+        state.process_event(InputEvent::new(EventType::LED.0, LedCode::LED_CAPSL.0, 1));
+        assert!(state.switch_vals().unwrap().contains(SwitchCode::SW_LID));
+        assert!(state.led_vals().unwrap().contains(LedCode::LED_CAPSL));
+
+        state.process_event(InputEvent::new(
+            EventType::SWITCH.0,
+            SwitchCode::SW_LID.0,
+            0,
+        ));
+        state.process_event(InputEvent::new(EventType::LED.0, LedCode::LED_CAPSL.0, 0));
+        assert!(!state.switch_vals().unwrap().contains(SwitchCode::SW_LID));
+        assert!(!state.led_vals().unwrap().contains(LedCode::LED_CAPSL));
     }
 }
