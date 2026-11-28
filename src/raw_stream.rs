@@ -690,9 +690,13 @@ impl RawDevice {
         let mut effect: sys::ff_effect = data.into();
         effect.id = -1;
 
+        // Duplicate the descriptor before uploading: if this failed after
+        // the upload, the effect would stay on the device with no
+        // `FFEffect` to erase it.
+        let fd = self.fd.try_clone()?;
+
         unsafe { sys::eviocsff(self.fd.as_raw_fd(), &effect)? };
 
-        let fd = self.fd.try_clone()?;
         let id = effect.id as u16;
 
         Ok(FFEffect { fd, id })
