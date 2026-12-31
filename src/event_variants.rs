@@ -10,7 +10,6 @@
 
 use std::fmt;
 use std::ops::Deref;
-use std::time::SystemTime;
 
 use crate::compat::input_event;
 use crate::constants::{
@@ -18,8 +17,8 @@ use crate::constants::{
     RepeatCode, SoundCode, SwitchCode, SynchronizationCode, UInputCode,
 };
 use crate::scancodes::KeyCode;
-use crate::{systime_to_timeval, EventType, FFEffectCode};
 use crate::{EventSummary, InputEvent};
+use crate::{EventType, FFEffectCode};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
 #[repr(transparent)]
@@ -119,25 +118,10 @@ macro_rules! input_event_newtype {
     ($name:ty, $evdev_type:path, $kind:path) => {
         impl $name {
             pub fn new($kind(code): $kind, value: i32) -> Self {
-                let raw = input_event {
-                    time: libc::timeval {
-                        tv_sec: 0,
-                        tv_usec: 0,
-                    },
-                    type_: $evdev_type.0,
-                    code,
-                    value,
-                };
-                Self::from_raw(raw)
+                Self::from_raw(InputEvent::new($evdev_type.0, code, value).0)
             }
             pub fn new_now($kind(code): $kind, value: i32) -> Self {
-                let raw = input_event {
-                    time: systime_to_timeval(&SystemTime::now()),
-                    type_: $evdev_type.0,
-                    code,
-                    value,
-                };
-                Self::from_raw(raw)
+                Self::from_raw(InputEvent::new_now($evdev_type.0, code, value).0)
             }
             pub fn destructure(&self) -> ($kind, i32) {
                 (self.code(), self.value())
