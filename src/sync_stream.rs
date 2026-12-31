@@ -1,4 +1,4 @@
-use crate::compat::{input_absinfo, input_event};
+use crate::compat::{input_absinfo, input_event, set_event_time};
 use crate::constants::*;
 use crate::device_state::DeviceState;
 use crate::ff::*;
@@ -494,12 +494,8 @@ fn compensate_events(state: &mut Option<SyncState>, dev: &mut Device) -> Option<
                     let value = get_value(vals, typ);
                     if prev != value {
                         $start.0 = typ.0 + 1;
-                        let ev = InputEvent::from(input_event {
-                            time: *$time,
-                            type_: EventType::$evtype.0,
-                            code: typ.0,
-                            value: value as _,
-                        });
+                        let mut ev = InputEvent::new(EventType::$evtype.0, typ.0, value as _);
+                        set_event_time(&mut ev.0, *$time);
                         return Some(ev);
                     }
                 }
@@ -571,12 +567,12 @@ fn compensate_events(state: &mut Option<SyncState>, dev: &mut Device) -> Option<
                     |st| st.led_vals().unwrap(),
                     |vals, led| vals.contains(led)
                 );
-                let ev = InputEvent::from(input_event {
-                    time: *time,
-                    type_: EventType::SYNCHRONIZATION.0,
-                    code: SynchronizationCode::SYN_REPORT.0,
-                    value: 0,
-                });
+                let mut ev = InputEvent::new(
+                    EventType::SYNCHRONIZATION.0,
+                    SynchronizationCode::SYN_REPORT.0,
+                    0,
+                );
+                set_event_time(&mut ev.0, *time);
                 *state = None;
                 return Some(ev);
             }
@@ -888,6 +884,7 @@ pub use tokio_stream::EventStream;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compat::EMPTY_EVENT;
 
     fn result_events_iter(
         events: &[input_event],
@@ -907,22 +904,17 @@ mod tests {
         result_events_iter(events).flatten()
     }
 
-    #[allow(non_upper_case_globals)]
-    const time: libc::timeval = libc::timeval {
-        tv_sec: 0,
-        tv_usec: 0,
-    };
     const KEY4: input_event = input_event {
-        time,
         type_: EventType::KEY.0,
         code: KeyCode::KEY_4.0,
         value: 1,
+        ..EMPTY_EVENT
     };
     const REPORT: input_event = input_event {
-        time,
         type_: EventType::SYNCHRONIZATION.0,
         code: SynchronizationCode::SYN_REPORT.0,
         value: 0,
+        ..EMPTY_EVENT
     };
     const DROPPED: input_event = input_event {
         code: SynchronizationCode::SYN_DROPPED.0,

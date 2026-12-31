@@ -179,7 +179,9 @@ mod sys;
 mod tests;
 pub mod uinput;
 
-use crate::compat::{input_absinfo, input_event, uinput_abs_setup};
+use crate::compat::{
+    event_time, input_absinfo, input_event, set_event_time, uinput_abs_setup, EMPTY_EVENT,
+};
 use std::fmt::{self, Display};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -373,7 +375,7 @@ impl InputEvent {
     /// Returns the timestamp associated with the event.
     #[inline]
     pub fn timestamp(&self) -> SystemTime {
-        timeval_to_systime(&self.0.time)
+        timeval_to_systime(&event_time(&self.0))
     }
 
     /// Returns the type of event this describes, e.g. Key, Switch, etc.
@@ -415,13 +417,10 @@ impl InputEvent {
     /// Create a new InputEvent. Only really useful for emitting events on virtual devices.
     pub fn new(type_: u16, code: u16, value: i32) -> Self {
         let raw = input_event {
-            time: libc::timeval {
-                tv_sec: 0,
-                tv_usec: 0,
-            },
             type_,
             code,
             value,
+            ..EMPTY_EVENT
         };
         Self(raw)
     }
@@ -433,13 +432,9 @@ impl InputEvent {
     /// the kernel will update `input_event.time` when it emits the events to any programs reading
     /// the event "file".
     pub fn new_now(type_: u16, code: u16, value: i32) -> Self {
-        let raw = input_event {
-            time: systime_to_timeval(&SystemTime::now()),
-            type_,
-            code,
-            value,
-        };
-        Self(raw)
+        let mut event = Self::new(type_, code, value);
+        set_event_time(&mut event.0, systime_to_timeval(&SystemTime::now()));
+        event
     }
 }
 
@@ -503,7 +498,7 @@ fn systime_to_timeval(time: &SystemTime) -> libc::timeval {
 
     libc::timeval {
         tv_sec: dur.as_secs() as libc::time_t * sign,
-        tv_usec: dur.subsec_micros() as libc::suseconds_t,
+        tv_usec: dur.subsec_micros() as _,
     }
 }
 
